@@ -120,12 +120,24 @@ uv run python db.py --add-provider \
   --free-end 6
 ```
 
-When switching providers, add the new one and optionally update the old one's
-end date directly in SQLite:
+Fixed charges per billing cycle (the provider's base charge and the TDU's fixed
+delivery fee) are optional and get spread evenly over each calendar month:
 
-```sql
-UPDATE energy_provider SET contract_end = '2027-01-14' WHERE name = 'Abundance Energy';
+```bash
+uv run python db.py --add-provider ... --base-charge 9.95 --tdu-fixed 4.06
 ```
+
+Use `--update-provider` to change an existing contract, for example to end the
+old one when you switch or to add fixed charges later. Only the fields you pass
+are changed. Add `--start` if a provider has more than one contract.
+
+```bash
+uv run python db.py --update-provider --name "Abundance Energy" --end 2027-01-14
+uv run python db.py --update-provider --name "New Energy Co" --base-charge 9.95 --tdu-fixed 4.06
+```
+
+The dashboard splits each day's cost into an energy side (energy charge plus
+base charge) and a TDU side (delivery charge plus fixed fee).
 
 The dashboard uses `contract_start` and `contract_end` to determine which
 provider's rates apply to each day's cost calculation.

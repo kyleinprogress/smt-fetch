@@ -122,6 +122,8 @@ CREATE TABLE IF NOT EXISTS energy_provider (
     tdu_charge_kwh      REAL    NOT NULL,           -- $/kWh TDU delivery charge
     free_start_hour     INTEGER,                    -- 0-23, hour the free-energy window opens (NULL = flat rate)
     free_end_hour       INTEGER,                    -- 0-23, hour the free-energy window closes
+    base_charge_monthly REAL    NOT NULL DEFAULT 0, -- $ provider base charge per billing cycle
+    tdu_fixed_monthly   REAL    NOT NULL DEFAULT 0, -- $ TDU fixed delivery charge per billing cycle
     created_at          TEXT    DEFAULT (datetime('now')),
     UNIQUE(name, contract_start)
 );
@@ -139,11 +141,17 @@ def get_connection() -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
-    # Migrate databases created before free-nights support
+    # Add provider columns introduced after a database was first created
+    migrations = {
+        "free_start_hour": "INTEGER",
+        "free_end_hour": "INTEGER",
+        "base_charge_monthly": "REAL NOT NULL DEFAULT 0",
+        "tdu_fixed_monthly": "REAL NOT NULL DEFAULT 0",
+    }
     cols = {r[1] for r in conn.execute("PRAGMA table_info(energy_provider)")}
-    for col in ("free_start_hour", "free_end_hour"):
+    for col, col_type in migrations.items():
         if col not in cols:
-            conn.execute(f"ALTER TABLE energy_provider ADD COLUMN {col} INTEGER")
+            conn.execute(f"ALTER TABLE energy_provider ADD COLUMN {col} {col_type}")
     conn.commit()
 
 
@@ -236,13 +244,7 @@ def seed_providers(conn: sqlite3.Connection) -> None:
         log.info("Seeded default provider: Abundance Energy")
 
 
-def add_provider(conn: sqlite3.Connection, name: str, start: str,
-                 energy_rate: float, tdu_rate: float, end: str | None = None,
-                 free_start: int | None = None, free_end: int | None = None) -> None:
-    """
-    Add a provider. free_start/free_end (hours, 0-23) define a nightly window
-    where the energy charge is waived; the TDU charge still applies.
-    """
+def _validate_free_window(free_start: int | None, free_end: int | None) -> None:
     if (free_start is None) != (free_end is None):
         raise ValueError("free_start and free_end must be given together")
     if free_start is not None:
@@ -250,21 +252,76 @@ def add_provider(conn: sqlite3.Connection, name: str, start: str,
             raise ValueError("free_start and free_end must be hours between 0 and 23")
         if free_start == free_end:
             raise ValueError("free_start and free_end must differ")
+
+
+def add_provider(conn: sqlite3.Connection, name: str, start: str,
+                 energy_rate: float, tdu_rate: float, end: str | None = None,
+                 free_start: int | None = None, free_end: int | None = None,
+                 base_charge: float = 0.0, tdu_fixed: float = 0.0) -> None:
+    """
+    Add a provider. free_start/free_end (hours, 0-23) define a nightly window
+    where the energy charge is waived; the TDU charge still applies.
+    base_charge and tdu_fixed are fixed dollars per billing cycle.
+    """
+    _validate_free_window(free_start, free_end)
     conn.execute("""
         INSERT INTO energy_provider
             (name, contract_start, contract_end, energy_charge_kwh, tdu_charge_kwh,
-             free_start_hour, free_end_hour)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (name, start, end, energy_rate, tdu_rate, free_start, free_end))
+             free_start_hour, free_end_hour, base_charge_monthly, tdu_fixed_monthly)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (name, start, end, energy_rate, tdu_rate, free_start, free_end,
+          base_charge or 0.0, tdu_fixed or 0.0))
     conn.commit()
     total = energy_rate + tdu_rate
     log.info(f"Added provider: {name} (start={start}, rate=${total:.4f}/kWh)")
 
 
+def update_provider(conn: sqlite3.Connection, name: str, start: str | None = None,
+                    end: str | None = None, energy_rate: float | None = None,
+                    tdu_rate: float | None = None, free_start: int | None = None,
+                    free_end: int | None = None, base_charge: float | None = None,
+                    tdu_fixed: float | None = None) -> None:
+    """
+    Update the given fields on an existing contract, matched by name (and
+    contract start date when a provider has more than one contract).
+    """
+    _validate_free_window(free_start, free_end)
+    fields = {
+        "contract_end": end,
+        "energy_charge_kwh": energy_rate,
+        "tdu_charge_kwh": tdu_rate,
+        "free_start_hour": free_start,
+        "free_end_hour": free_end,
+        "base_charge_monthly": base_charge,
+        "tdu_fixed_monthly": tdu_fixed,
+    }
+    fields = {k: v for k, v in fields.items() if v is not None}
+    if not fields:
+        raise ValueError("nothing to update")
+
+    where, params = "name = ?", [name]
+    if start is not None:
+        where += " AND contract_start = ?"
+        params.append(start)
+    matches = conn.execute(
+        f"SELECT COUNT(*) FROM energy_provider WHERE {where}", params
+    ).fetchone()[0]
+    if matches == 0:
+        raise ValueError(f"no provider contract found for {name!r}")
+    if matches > 1:
+        raise ValueError(f"{name!r} has {matches} contracts; pass the contract start date")
+
+    assignments = ", ".join(f"{col} = ?" for col in fields)
+    conn.execute(f"UPDATE energy_provider SET {assignments} WHERE {where}",
+                 [*fields.values(), *params])
+    conn.commit()
+    log.info(f"Updated provider: {name} ({', '.join(fields)})")
+
+
 def list_providers(conn: sqlite3.Connection) -> None:
     rows = conn.execute("""
         SELECT name, contract_start, contract_end, energy_charge_kwh, tdu_charge_kwh,
-               free_start_hour, free_end_hour
+               free_start_hour, free_end_hour, base_charge_monthly, tdu_fixed_monthly
         FROM energy_provider ORDER BY contract_start
     """).fetchall()
     if not rows:
@@ -282,6 +339,9 @@ def list_providers(conn: sqlite3.Connection) -> None:
         if r["free_start_hour"] is not None:
             print(f"    Free energy: {r['free_start_hour']:02d}:00 → {r['free_end_hour']:02d}:00"
                   f" (${r['tdu_charge_kwh']:.4f}/kWh TDU only)")
+        if r["base_charge_monthly"] or r["tdu_fixed_monthly"]:
+            print(f"    Fixed:       ${r['base_charge_monthly']:.2f} base + "
+                  f"${r['tdu_fixed_monthly']:.2f} TDU per month")
         print()
 
 
@@ -296,6 +356,8 @@ def main():
     # Provider management
     parser.add_argument("--add-provider", action="store_true",
                         help="Add a new energy provider")
+    parser.add_argument("--update-provider", action="store_true",
+                        help="Update fields on an existing provider contract (match by --name, and --start if needed)")
     parser.add_argument("--list-providers", action="store_true",
                         help="List all energy providers")
     parser.add_argument("--name", type=str, help="Provider name")
@@ -307,6 +369,10 @@ def main():
                         help="Hour (0-23) the free-energy window opens, e.g. 23")
     parser.add_argument("--free-end", type=int, default=None,
                         help="Hour (0-23) the free-energy window closes, e.g. 6")
+    parser.add_argument("--base-charge", type=float, default=None,
+                        help="Provider base charge in dollars per billing cycle")
+    parser.add_argument("--tdu-fixed", type=float, default=None,
+                        help="TDU fixed delivery charge in dollars per billing cycle")
 
     args = parser.parse_args()
 
@@ -324,7 +390,19 @@ def main():
             parser.error("--add-provider requires --name, --start, --energy-rate, and --tdu-rate")
         try:
             add_provider(conn, args.name, args.start, args.energy_rate, args.tdu_rate, args.end,
-                         args.free_start, args.free_end)
+                         args.free_start, args.free_end, args.base_charge, args.tdu_fixed)
+        except ValueError as e:
+            parser.error(str(e))
+        conn.close()
+        return
+
+    if args.update_provider:
+        if not args.name:
+            parser.error("--update-provider requires --name")
+        try:
+            update_provider(conn, args.name, args.start, args.end, args.energy_rate,
+                            args.tdu_rate, args.free_start, args.free_end,
+                            args.base_charge, args.tdu_fixed)
         except ValueError as e:
             parser.error(str(e))
         conn.close()

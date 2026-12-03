@@ -544,12 +544,16 @@
                 document.getElementById('avg-cost').innerHTML =
                     '$' + costSummary.avg_daily_cost.toFixed(2);
                 document.getElementById('avg-cost-subtitle').textContent =
+                    (costSummary.current_provider ? costSummary.current_provider + ' · ' : '') +
                     '$' + costSummary.current_rate.toFixed(4) + '/kWh';
 
                 document.getElementById('total-cost').innerHTML =
                     '$' + costSummary.total_cost.toFixed(2);
                 document.getElementById('total-cost-subtitle').textContent =
-                    costSummary.current_provider || '';
+                    costSummary.energy_cost != null
+                        ? 'Energy $' + costSummary.energy_cost.toFixed(2) +
+                          ' · TDU $' + costSummary.tdu_cost.toFixed(2)
+                        : (costSummary.current_provider || '');
             }
         }
 
@@ -712,7 +716,13 @@
                                         return 'High: ' + item.parsed.y.toFixed(1) + ' °F';
                                     }
                                     if (item.dataset.yAxisID === 'yCost') {
-                                        return 'Cost: $' + item.parsed.y.toFixed(2);
+                                        const cost = costByDate[item.label];
+                                        const lines = ['Cost: $' + item.parsed.y.toFixed(2)];
+                                        if (cost && cost.energy_cost != null) {
+                                            lines.push('  Energy: $' + cost.energy_cost.toFixed(2));
+                                            lines.push('  TDU: $' + cost.tdu_cost.toFixed(2));
+                                        }
+                                        return lines;
                                     }
                                     return item.parsed.y.toFixed(2) + ' kWh';
                                 }

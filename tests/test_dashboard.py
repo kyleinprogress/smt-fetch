@@ -180,3 +180,33 @@ class TestCost:
         summary = await (await client.get("/api/cost/summary")).json()
         assert summary["total_cost"] == pytest.approx(19.16, abs=0.01)
         assert summary["current_provider"] == "Night"
+
+    @pytest.mark.asyncio
+    async def test_cost_split_without_fixed_charges(self, client, seeded_db):
+        add_provider(seeded_db, "Night", "2026-01-01", 0.06, 0.07, free_start=23, free_end=6)
+        data = await (await client.get("/api/cost/daily")).json()
+        assert data[0]["energy_cost"] == pytest.approx(66 * 0.06, abs=0.01)
+        assert data[0]["tdu_cost"] == pytest.approx(80 * 0.07, abs=0.01)
+        assert data[0]["daily_cost"] == pytest.approx(9.56, abs=0.01)
+
+    @pytest.mark.asyncio
+    async def test_fixed_charges_prorated_by_month_length(self, client, seeded_db):
+        # March has 31 days: 9.30/31 = 0.30 and 3.10/31 = 0.10 per day
+        add_provider(seeded_db, "Night", "2026-01-01", 0.06, 0.07, free_start=23, free_end=6,
+                     base_charge=9.30, tdu_fixed=3.10)
+        data = await (await client.get("/api/cost/daily")).json()
+        assert data[0]["energy_cost"] == pytest.approx(66 * 0.06 + 0.30, abs=0.01)
+        assert data[0]["tdu_cost"] == pytest.approx(80 * 0.07 + 0.10, abs=0.01)
+        assert data[0]["daily_cost"] == pytest.approx(9.96, abs=0.01)
+
+        summary = await (await client.get("/api/cost/summary")).json()
+        assert summary["energy_cost"] == pytest.approx(2 * 4.26, abs=0.01)
+        assert summary["tdu_cost"] == pytest.approx(2 * 5.70, abs=0.01)
+        assert summary["total_cost"] == pytest.approx(19.92, abs=0.01)
+
+    @pytest.mark.asyncio
+    async def test_cost_is_null_without_provider(self, client):
+        data = await (await client.get("/api/cost/daily")).json()
+        assert data[0]["daily_cost"] is None
+        summary = await (await client.get("/api/cost/summary")).json()
+        assert summary["total_cost"] == 0
