@@ -244,40 +244,50 @@ async def api_intervals(request):
         conn.close()
 
 
-# Daily cost per provider contract. TDU applies to every kWh; the energy charge
-# is skipped for intervals inside the provider's free window (if it has one).
-_DAILY_COST_SQL = """
+# True when an interval falls inside its provider's free-energy window.
+_IN_FREE_WINDOW = """(ep.free_start_hour IS NOT NULL AND (
+        (ep.free_start_hour > ep.free_end_hour
+            AND (CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
+              OR CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour))
+     OR (ep.free_start_hour < ep.free_end_hour
+            AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
+            AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour)))"""
+
+# Daily cost per provider contract, split into the provider's energy side and
+# the TDU delivery side. TDU applies to every kWh; the energy charge is skipped
+# inside the provider's free window. Fixed monthly charges are spread evenly
+# over the days of the calendar month.
+_DAILY_COST_SQL = f"""
     SELECT
-        iu.date,
-        ROUND(SUM(iu.consumption_kwh), 4) AS total_kwh,
-        ep.name AS provider_name,
-        ep.energy_charge_kwh,
-        ep.tdu_charge_kwh,
-        ROUND(ep.energy_charge_kwh + ep.tdu_charge_kwh, 6) AS total_rate,
-        ROUND(SUM(CASE WHEN ep.free_start_hour IS NOT NULL AND (
-                (ep.free_start_hour > ep.free_end_hour
-                    AND (CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
-                      OR CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour))
-             OR (ep.free_start_hour < ep.free_end_hour
-                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
-                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour)
-            ) THEN iu.consumption_kwh ELSE 0 END), 4) AS free_kwh,
-        ROUND(SUM(iu.consumption_kwh * (ep.tdu_charge_kwh + CASE
-            WHEN ep.free_start_hour IS NOT NULL AND (
-                (ep.free_start_hour > ep.free_end_hour
-                    AND (CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
-                      OR CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour))
-             OR (ep.free_start_hour < ep.free_end_hour
-                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
-                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour)
-            ) THEN 0 ELSE ep.energy_charge_kwh END)), 2) AS daily_cost
-    FROM interval_usage iu
-    LEFT JOIN energy_provider ep
-        ON iu.date >= ep.contract_start
-        AND (ep.contract_end IS NULL OR iu.date <= ep.contract_end)
-    WHERE iu.read_type = 'C'
-    GROUP BY iu.date, iu.esiid, ep.id
-    ORDER BY iu.date
+        date, total_kwh, provider_name, energy_charge_kwh, tdu_charge_kwh,
+        total_rate, free_kwh,
+        ROUND(energy_usage + base_daily, 2) AS energy_cost,
+        ROUND(tdu_usage + tdu_fixed_daily, 2) AS tdu_cost,
+        ROUND(energy_usage + base_daily + tdu_usage + tdu_fixed_daily, 2) AS daily_cost
+    FROM (
+        SELECT
+            iu.date,
+            ROUND(SUM(iu.consumption_kwh), 4) AS total_kwh,
+            ep.name AS provider_name,
+            ep.energy_charge_kwh,
+            ep.tdu_charge_kwh,
+            ROUND(ep.energy_charge_kwh + ep.tdu_charge_kwh, 6) AS total_rate,
+            ROUND(SUM(CASE WHEN {_IN_FREE_WINDOW} THEN iu.consumption_kwh ELSE 0 END), 4) AS free_kwh,
+            SUM(CASE WHEN {_IN_FREE_WINDOW} THEN 0
+                     ELSE iu.consumption_kwh * ep.energy_charge_kwh END) AS energy_usage,
+            SUM(iu.consumption_kwh) * ep.tdu_charge_kwh AS tdu_usage,
+            ep.base_charge_monthly / CAST(STRFTIME('%d', iu.date, 'start of month', '+1 month', '-1 day') AS REAL)
+                AS base_daily,
+            ep.tdu_fixed_monthly / CAST(STRFTIME('%d', iu.date, 'start of month', '+1 month', '-1 day') AS REAL)
+                AS tdu_fixed_daily
+        FROM interval_usage iu
+        LEFT JOIN energy_provider ep
+            ON iu.date >= ep.contract_start
+            AND (ep.contract_end IS NULL OR iu.date <= ep.contract_end)
+        WHERE iu.read_type = 'C'
+        GROUP BY iu.date, iu.esiid, ep.id
+    )
+    ORDER BY date
 """
 
 
@@ -303,6 +313,8 @@ async def api_cost_summary(request):
 
         return json_response({
             "total_cost": round(sum(costs), 2),
+            "energy_cost": round(sum(r["energy_cost"] or 0 for r in rows), 2),
+            "tdu_cost": round(sum(r["tdu_cost"] or 0 for r in rows), 2),
             "avg_daily_cost": round(sum(costs) / len(costs), 2),
             "min_daily_cost": round(min(costs), 2),
             "max_daily_cost": round(max(costs), 2),

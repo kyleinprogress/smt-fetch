@@ -2,7 +2,7 @@ import sqlite3
 import pytest
 from pathlib import Path
 
-from db import init_db, import_csv, seed_providers, add_provider
+from db import init_db, import_csv, seed_providers, add_provider, update_provider
 
 
 class TestInitDb:
@@ -170,4 +170,42 @@ class TestProviders:
         row = conn.execute("SELECT * FROM energy_provider").fetchone()
         assert row["name"] == "Old"
         assert row["free_start_hour"] is None
+        assert row["base_charge_monthly"] == 0
+        assert row["tdu_fixed_monthly"] == 0
         conn.close()
+
+    def test_add_provider_fixed_charges(self, test_db):
+        add_provider(test_db, "Fixed Energy", "2026-01-01", 0.06, 0.07,
+                     base_charge=9.95, tdu_fixed=4.06)
+        row = test_db.execute("SELECT * FROM energy_provider").fetchone()
+        assert row["base_charge_monthly"] == 9.95
+        assert row["tdu_fixed_monthly"] == 4.06
+
+    def test_update_provider_changes_only_given_fields(self, test_db):
+        add_provider(test_db, "Test Energy", "2026-01-01", 0.08, 0.05)
+        update_provider(test_db, "Test Energy", end="2026-06-30", base_charge=5.0)
+        row = test_db.execute("SELECT * FROM energy_provider").fetchone()
+        assert row["contract_end"] == "2026-06-30"
+        assert row["base_charge_monthly"] == 5.0
+        assert row["energy_charge_kwh"] == 0.08
+        assert row["tdu_fixed_monthly"] == 0
+
+    def test_update_provider_unknown_name(self, test_db):
+        with pytest.raises(ValueError):
+            update_provider(test_db, "Nobody", base_charge=5.0)
+
+    def test_update_provider_nothing_to_update(self, test_db):
+        add_provider(test_db, "Test Energy", "2026-01-01", 0.08, 0.05)
+        with pytest.raises(ValueError):
+            update_provider(test_db, "Test Energy")
+
+    def test_update_provider_needs_start_when_ambiguous(self, test_db):
+        add_provider(test_db, "Test Energy", "2025-01-01", 0.08, 0.05, end="2025-12-31")
+        add_provider(test_db, "Test Energy", "2026-01-01", 0.09, 0.05)
+        with pytest.raises(ValueError):
+            update_provider(test_db, "Test Energy", base_charge=5.0)
+        update_provider(test_db, "Test Energy", start="2026-01-01", base_charge=5.0)
+        rows = test_db.execute(
+            "SELECT base_charge_monthly FROM energy_provider ORDER BY contract_start"
+        ).fetchall()
+        assert [r[0] for r in rows] == [0, 5.0]
