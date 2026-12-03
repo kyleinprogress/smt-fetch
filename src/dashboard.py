@@ -17,7 +17,7 @@ from aiohttp import web
 from dotenv import load_dotenv
 
 import asyncio
-from db import get_connection
+from db import get_connection, init_db
 from report import generate_report
 
 load_dotenv()
@@ -244,25 +244,47 @@ async def api_intervals(request):
         conn.close()
 
 
+# Daily cost per provider contract. TDU applies to every kWh; the energy charge
+# is skipped for intervals inside the provider's free window (if it has one).
+_DAILY_COST_SQL = """
+    SELECT
+        iu.date,
+        ROUND(SUM(iu.consumption_kwh), 4) AS total_kwh,
+        ep.name AS provider_name,
+        ep.energy_charge_kwh,
+        ep.tdu_charge_kwh,
+        ROUND(ep.energy_charge_kwh + ep.tdu_charge_kwh, 6) AS total_rate,
+        ROUND(SUM(CASE WHEN ep.free_start_hour IS NOT NULL AND (
+                (ep.free_start_hour > ep.free_end_hour
+                    AND (CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
+                      OR CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour))
+             OR (ep.free_start_hour < ep.free_end_hour
+                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
+                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour)
+            ) THEN iu.consumption_kwh ELSE 0 END), 4) AS free_kwh,
+        ROUND(SUM(iu.consumption_kwh * (ep.tdu_charge_kwh + CASE
+            WHEN ep.free_start_hour IS NOT NULL AND (
+                (ep.free_start_hour > ep.free_end_hour
+                    AND (CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
+                      OR CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour))
+             OR (ep.free_start_hour < ep.free_end_hour
+                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) >= ep.free_start_hour
+                    AND CAST(SUBSTR(iu.interval_start, 12, 2) AS INT) < ep.free_end_hour)
+            ) THEN 0 ELSE ep.energy_charge_kwh END)), 2) AS daily_cost
+    FROM interval_usage iu
+    LEFT JOIN energy_provider ep
+        ON iu.date >= ep.contract_start
+        AND (ep.contract_end IS NULL OR iu.date <= ep.contract_end)
+    WHERE iu.read_type = 'C'
+    GROUP BY iu.date, iu.esiid, ep.id
+    ORDER BY iu.date
+"""
+
+
 async def api_cost_daily(request):
     conn = get_connection()
     try:
-        rows = conn.execute("""
-            SELECT
-                du.date,
-                du.total_kwh,
-                ep.name AS provider_name,
-                ep.energy_charge_kwh,
-                ep.tdu_charge_kwh,
-                ROUND(ep.energy_charge_kwh + ep.tdu_charge_kwh, 6) AS total_rate,
-                ROUND(du.total_kwh * (ep.energy_charge_kwh + ep.tdu_charge_kwh), 2) AS daily_cost
-            FROM daily_usage du
-            LEFT JOIN energy_provider ep
-                ON du.date >= ep.contract_start
-                AND (ep.contract_end IS NULL OR du.date <= ep.contract_end)
-            WHERE du.read_type = 'C'
-            ORDER BY du.date
-        """).fetchall()
+        rows = conn.execute(_DAILY_COST_SQL).fetchall()
         return json_response(rows_to_dicts(rows))
     finally:
         conn.close()
@@ -271,20 +293,7 @@ async def api_cost_daily(request):
 async def api_cost_summary(request):
     conn = get_connection()
     try:
-        rows = conn.execute("""
-            SELECT
-                du.total_kwh,
-                ROUND(du.total_kwh * (ep.energy_charge_kwh + ep.tdu_charge_kwh), 2) AS daily_cost,
-                ep.name AS provider_name,
-                ep.energy_charge_kwh,
-                ep.tdu_charge_kwh
-            FROM daily_usage du
-            LEFT JOIN energy_provider ep
-                ON du.date >= ep.contract_start
-                AND (ep.contract_end IS NULL OR du.date <= ep.contract_end)
-            WHERE du.read_type = 'C'
-            ORDER BY du.date
-        """).fetchall()
+        rows = conn.execute(_DAILY_COST_SQL).fetchall()
 
         if not rows:
             return json_response({"total_cost": 0, "avg_daily_cost": 0})
@@ -404,5 +413,9 @@ def create_app():
 
 
 if __name__ == "__main__":
+    # Apply schema migrations so cost queries work against older databases
+    _conn = get_connection()
+    init_db(_conn)
+    _conn.close()
     log.info(f"Starting dashboard on {DASH_HOST}:{DASH_PORT}")
     web.run_app(create_app(), host=DASH_HOST, port=DASH_PORT)

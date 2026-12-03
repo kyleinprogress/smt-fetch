@@ -122,3 +122,52 @@ class TestProviders:
         assert row is not None
         assert row["energy_charge_kwh"] == 0.08
         assert row["tdu_charge_kwh"] == 0.05
+
+    def test_add_provider_free_window(self, test_db):
+        """add_provider stores the free-energy window."""
+        add_provider(test_db, "Night Energy", "2026-01-01", 0.06, 0.07,
+                     free_start=23, free_end=6)
+        row = test_db.execute(
+            "SELECT * FROM energy_provider WHERE name = 'Night Energy'"
+        ).fetchone()
+        assert row["free_start_hour"] == 23
+        assert row["free_end_hour"] == 6
+
+    def test_add_provider_flat_rate_has_no_window(self, test_db):
+        add_provider(test_db, "Flat Energy", "2026-01-01", 0.08, 0.05)
+        row = test_db.execute(
+            "SELECT * FROM energy_provider WHERE name = 'Flat Energy'"
+        ).fetchone()
+        assert row["free_start_hour"] is None
+        assert row["free_end_hour"] is None
+
+    @pytest.mark.parametrize("free_start,free_end", [(23, None), (None, 6), (24, 6), (6, 6)])
+    def test_add_provider_rejects_bad_window(self, test_db, free_start, free_end):
+        with pytest.raises(ValueError):
+            add_provider(test_db, "Bad Energy", "2026-01-01", 0.06, 0.07,
+                         free_start=free_start, free_end=free_end)
+
+    def test_init_db_migrates_old_provider_table(self):
+        """init_db adds the free-window columns to a pre-existing table."""
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("""
+            CREATE TABLE energy_provider (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                contract_start TEXT NOT NULL,
+                contract_end TEXT,
+                energy_charge_kwh REAL NOT NULL,
+                tdu_charge_kwh REAL NOT NULL,
+                created_at TEXT DEFAULT (datetime('now')),
+                UNIQUE(name, contract_start)
+            )
+        """)
+        conn.execute("INSERT INTO energy_provider (name, contract_start, energy_charge_kwh, tdu_charge_kwh)"
+                     " VALUES ('Old', '2026-01-01', 0.07, 0.05)")
+        init_db(conn)
+        init_db(conn)  # idempotent
+        row = conn.execute("SELECT * FROM energy_provider").fetchone()
+        assert row["name"] == "Old"
+        assert row["free_start_hour"] is None
+        conn.close()

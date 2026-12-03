@@ -4,6 +4,7 @@ from unittest.mock import patch, MagicMock
 from aiohttp.test_utils import TestServer, TestClient
 
 from dashboard import create_app
+from db import add_provider
 
 
 @pytest.fixture
@@ -136,3 +137,46 @@ class TestDashboardEndpoints:
         assert resp1.status == 200
         resp2 = await client.get("/api/report")
         assert resp2.status == 429
+
+
+class TestCost:
+    """seeded_db days: 0.5 kWh per interval, 1.5 kWh from 10:00-18:00 = 80 kWh/day.
+    A 23:00-06:00 window covers 28 intervals = 14 kWh."""
+
+    @pytest.mark.asyncio
+    async def test_flat_rate_cost(self, client, seeded_db):
+        add_provider(seeded_db, "Flat", "2026-01-01", 0.07, 0.05)
+        data = await (await client.get("/api/cost/daily")).json()
+        assert len(data) == 2
+        assert data[0]["total_kwh"] == 80.0
+        assert data[0]["free_kwh"] == 0
+        assert data[0]["daily_cost"] == pytest.approx(80 * 0.12, abs=0.01)
+
+    @pytest.mark.asyncio
+    async def test_free_nights_cost(self, client, seeded_db):
+        add_provider(seeded_db, "Night", "2026-01-01", 0.06, 0.07, free_start=23, free_end=6)
+        data = await (await client.get("/api/cost/daily")).json()
+        assert data[0]["total_kwh"] == 80.0
+        assert data[0]["free_kwh"] == 14.0
+        # TDU on all 80 kWh, energy charge on the 66 daytime kWh only
+        assert data[0]["daily_cost"] == pytest.approx(80 * 0.07 + 66 * 0.06, abs=0.01)
+
+    @pytest.mark.asyncio
+    async def test_same_day_free_window(self, client, seeded_db):
+        add_provider(seeded_db, "Midday", "2026-01-01", 0.06, 0.07, free_start=10, free_end=18)
+        data = await (await client.get("/api/cost/daily")).json()
+        assert data[0]["free_kwh"] == 48.0
+        assert data[0]["daily_cost"] == pytest.approx(80 * 0.07 + 32 * 0.06, abs=0.01)
+
+    @pytest.mark.asyncio
+    async def test_provider_switch_uses_each_contract(self, client, seeded_db):
+        add_provider(seeded_db, "Flat", "2026-01-01", 0.07, 0.05, end="2026-03-04")
+        add_provider(seeded_db, "Night", "2026-03-05", 0.06, 0.07, free_start=23, free_end=6)
+        data = await (await client.get("/api/cost/daily")).json()
+        assert [d["provider_name"] for d in data] == ["Flat", "Night"]
+        assert data[0]["daily_cost"] == pytest.approx(9.60, abs=0.01)
+        assert data[1]["daily_cost"] == pytest.approx(9.56, abs=0.01)
+
+        summary = await (await client.get("/api/cost/summary")).json()
+        assert summary["total_cost"] == pytest.approx(19.16, abs=0.01)
+        assert summary["current_provider"] == "Night"
