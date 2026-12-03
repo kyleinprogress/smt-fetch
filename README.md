@@ -107,6 +107,19 @@ uv run python db.py --add-provider \
   --tdu-rate 0.055
 ```
 
+For a "free nights" plan, pass the free window as whole hours. The energy
+charge is skipped for usage inside the window; the TDU charge still applies.
+
+```bash
+uv run python db.py --add-provider \
+  --name "Night Energy Co" \
+  --start 2027-01-15 \
+  --energy-rate 0.0609 \
+  --tdu-rate 0.068673 \
+  --free-start 23 \
+  --free-end 6
+```
+
 When switching providers, add the new one and optionally update the old one's
 end date directly in SQLite:
 

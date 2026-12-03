@@ -120,6 +120,8 @@ CREATE TABLE IF NOT EXISTS energy_provider (
     contract_end        TEXT,                       -- YYYY-MM-DD, NULL = current/active
     energy_charge_kwh   REAL    NOT NULL,           -- $/kWh base energy rate
     tdu_charge_kwh      REAL    NOT NULL,           -- $/kWh TDU delivery charge
+    free_start_hour     INTEGER,                    -- 0-23, hour the free-energy window opens (NULL = flat rate)
+    free_end_hour       INTEGER,                    -- 0-23, hour the free-energy window closes
     created_at          TEXT    DEFAULT (datetime('now')),
     UNIQUE(name, contract_start)
 );
@@ -137,6 +139,11 @@ def get_connection() -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    # Migrate databases created before free-nights support
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(energy_provider)")}
+    for col in ("free_start_hour", "free_end_hour"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE energy_provider ADD COLUMN {col} INTEGER")
     conn.commit()
 
 
@@ -230,11 +237,25 @@ def seed_providers(conn: sqlite3.Connection) -> None:
 
 
 def add_provider(conn: sqlite3.Connection, name: str, start: str,
-                 energy_rate: float, tdu_rate: float, end: str | None = None) -> None:
+                 energy_rate: float, tdu_rate: float, end: str | None = None,
+                 free_start: int | None = None, free_end: int | None = None) -> None:
+    """
+    Add a provider. free_start/free_end (hours, 0-23) define a nightly window
+    where the energy charge is waived; the TDU charge still applies.
+    """
+    if (free_start is None) != (free_end is None):
+        raise ValueError("free_start and free_end must be given together")
+    if free_start is not None:
+        if not (0 <= free_start <= 23 and 0 <= free_end <= 23):
+            raise ValueError("free_start and free_end must be hours between 0 and 23")
+        if free_start == free_end:
+            raise ValueError("free_start and free_end must differ")
     conn.execute("""
-        INSERT INTO energy_provider (name, contract_start, contract_end, energy_charge_kwh, tdu_charge_kwh)
-        VALUES (?, ?, ?, ?, ?)
-    """, (name, start, end, energy_rate, tdu_rate))
+        INSERT INTO energy_provider
+            (name, contract_start, contract_end, energy_charge_kwh, tdu_charge_kwh,
+             free_start_hour, free_end_hour)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (name, start, end, energy_rate, tdu_rate, free_start, free_end))
     conn.commit()
     total = energy_rate + tdu_rate
     log.info(f"Added provider: {name} (start={start}, rate=${total:.4f}/kWh)")
@@ -242,7 +263,8 @@ def add_provider(conn: sqlite3.Connection, name: str, start: str,
 
 def list_providers(conn: sqlite3.Connection) -> None:
     rows = conn.execute("""
-        SELECT name, contract_start, contract_end, energy_charge_kwh, tdu_charge_kwh
+        SELECT name, contract_start, contract_end, energy_charge_kwh, tdu_charge_kwh,
+               free_start_hour, free_end_hour
         FROM energy_provider ORDER BY contract_start
     """).fetchall()
     if not rows:
@@ -257,6 +279,9 @@ def list_providers(conn: sqlite3.Connection) -> None:
         print(f"    Energy rate: ${r['energy_charge_kwh']:.4f}/kWh")
         print(f"    TDU rate:    ${r['tdu_charge_kwh']:.4f}/kWh")
         print(f"    Total rate:  ${total:.4f}/kWh")
+        if r["free_start_hour"] is not None:
+            print(f"    Free energy: {r['free_start_hour']:02d}:00 → {r['free_end_hour']:02d}:00"
+                  f" (${r['tdu_charge_kwh']:.4f}/kWh TDU only)")
         print()
 
 
@@ -278,6 +303,10 @@ def main():
     parser.add_argument("--end", type=str, default=None, help="Contract end date (YYYY-MM-DD)")
     parser.add_argument("--energy-rate", type=float, help="Energy charge per kWh")
     parser.add_argument("--tdu-rate", type=float, help="TDU delivery charge per kWh")
+    parser.add_argument("--free-start", type=int, default=None,
+                        help="Hour (0-23) the free-energy window opens, e.g. 23")
+    parser.add_argument("--free-end", type=int, default=None,
+                        help="Hour (0-23) the free-energy window closes, e.g. 6")
 
     args = parser.parse_args()
 
@@ -293,7 +322,11 @@ def main():
     if args.add_provider:
         if not all([args.name, args.start, args.energy_rate is not None, args.tdu_rate is not None]):
             parser.error("--add-provider requires --name, --start, --energy-rate, and --tdu-rate")
-        add_provider(conn, args.name, args.start, args.energy_rate, args.tdu_rate, args.end)
+        try:
+            add_provider(conn, args.name, args.start, args.energy_rate, args.tdu_rate, args.end,
+                         args.free_start, args.free_end)
+        except ValueError as e:
+            parser.error(str(e))
         conn.close()
         return
 
